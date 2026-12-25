@@ -6,16 +6,27 @@ APP_NAME="MacToolbox"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 BUILD_CONFIG="${1:-release}"
+ARCH_MODE="${2:-universal}" # universal (arm64 + x86_64) | native
 
-echo "==> Building ${APP_NAME} (${BUILD_CONFIG})..."
 cd "$ROOT_DIR"
-swift build -c "$BUILD_CONFIG"
 
-BIN_PATH="$(swift build -c "$BUILD_CONFIG" --show-bin-path)/${APP_NAME}"
+if [[ "$ARCH_MODE" == "universal" ]]; then
+  echo "==> Building ${APP_NAME} (${BUILD_CONFIG}, Universal: arm64 + x86_64)..."
+  swift build -c "$BUILD_CONFIG" --arch arm64 --arch x86_64
+  BIN_PATH="$(swift build -c "$BUILD_CONFIG" --arch arm64 --arch x86_64 --show-bin-path)/${APP_NAME}"
+else
+  echo "==> Building ${APP_NAME} (${BUILD_CONFIG}, native)..."
+  swift build -c "$BUILD_CONFIG"
+  BIN_PATH="$(swift build -c "$BUILD_CONFIG" --show-bin-path)/${APP_NAME}"
+fi
+
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Error: executable not found at $BIN_PATH" >&2
   exit 1
 fi
+
+echo "==> Binary architectures:"
+lipo -info "$BIN_PATH" || true
 
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE"
@@ -62,9 +73,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -78,6 +89,14 @@ EOF
 if command -v codesign >/dev/null 2>&1; then
   echo "==> Applying ad-hoc signature..."
   codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
+
+if [[ "$ARCH_MODE" == "universal" ]]; then
+  ZIP_PATH="$DIST_DIR/${APP_NAME}-Universal.zip"
+  rm -f "$ZIP_PATH"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+  ZIP_SIZE="$(du -sh "$ZIP_PATH" | awk '{print $1}')"
+  echo "==> Universal archive ready for AirDrop/Intel Macs: $ZIP_PATH ($ZIP_SIZE)"
 fi
 
 SIZE="$(du -sh "$APP_BUNDLE" | awk '{print $1}')"

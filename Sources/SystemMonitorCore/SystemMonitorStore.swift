@@ -25,6 +25,10 @@ public final class SystemMonitorStore {
     public private(set) var isUpdatingAirDrop: Bool = false
     public private(set) var airDropError: String?
 
+    // 进程退出操作反馈
+    public private(set) var lastActionNotice: String?
+    public private(set) var lastActionError: String?
+
     private let sampler: NativeMetricsSampler
     private let settingsStore: SystemMonitorSettingsStore
     private let airDropService: AirDropService?
@@ -124,6 +128,27 @@ public final class SystemMonitorStore {
         transform(&settings)
         settings.refreshIntervalSeconds = max(1.0, min(10.0, settings.refreshIntervalSeconds))
         settingsStore.save(settings)
+    }
+
+    /// 优雅退出或强制退出占用资源过高的软件，并在 350ms 后立即刷新列表。
+    public func terminateApp(_ item: AppUsageItem, force: Bool) {
+        lastActionError = nil
+        lastActionNotice = nil
+        do {
+            try ProcessTerminator.terminate(item, force: force)
+            lastActionNotice = force ? "已强制退出「\(item.name)」" : "已向「\(item.name)」发送退出请求"
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                await self?.captureOnce()
+            }
+        } catch {
+            lastActionError = error.localizedDescription
+        }
+    }
+
+    public func clearActionFeedback() {
+        lastActionNotice = nil
+        lastActionError = nil
     }
 
     private func captureOnce() async {

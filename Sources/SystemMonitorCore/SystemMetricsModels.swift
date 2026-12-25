@@ -132,6 +132,33 @@ public struct ThermalSensorReading: Identifiable, Sendable, Equatable {
     }
 }
 
+/// 单个物理风扇转速读数。
+public struct FanReading: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let index: Int
+    public let name: String
+    public let currentRPM: Double
+    public let minRPM: Double
+    public let maxRPM: Double
+
+    /// 当前转速在 [minRPM, maxRPM] 中的相对比例（0...1）。
+    public var speedRatio: Double {
+        guard maxRPM > minRPM else {
+            return maxRPM > 0 ? min(1.0, max(0.0, currentRPM / maxRPM)) : 0
+        }
+        return min(1.0, max(0.0, (currentRPM - minRPM) / (maxRPM - minRPM)))
+    }
+
+    public init(id: String, index: Int, name: String, currentRPM: Double, minRPM: Double, maxRPM: Double) {
+        self.id = id
+        self.index = index
+        self.name = name
+        self.currentRPM = currentRPM
+        self.minRPM = minRPM
+        self.maxRPM = maxRPM
+    }
+}
+
 /// 温度与散热快照。
 public struct ThermalSnapshot: Sendable, Equatable {
     /// 主温度（优先取 CPU/SoC 芯片均温，无则取全体有效传感器均温）。
@@ -146,6 +173,8 @@ public struct ThermalSnapshot: Sendable, Equatable {
     public let thermalState: ProcessInfo.ThermalState
     /// 全部有效传感器读数（按温度降序）。
     public let sensors: [ThermalSensorReading]
+    /// 物理风扇列表（无风扇机型为空）。
+    public let fans: [FanReading]
 
     public static let empty = ThermalSnapshot(
         primaryCelsius: nil,
@@ -153,7 +182,8 @@ public struct ThermalSnapshot: Sendable, Equatable {
         gpuCelsius: nil,
         ssdCelsius: nil,
         thermalState: .nominal,
-        sensors: []
+        sensors: [],
+        fans: []
     )
 
     public var thermalLevelDescription: String {
@@ -178,7 +208,8 @@ public struct ThermalSnapshot: Sendable, Equatable {
         gpuCelsius: Double?,
         ssdCelsius: Double?,
         thermalState: ProcessInfo.ThermalState,
-        sensors: [ThermalSensorReading]
+        sensors: [ThermalSensorReading],
+        fans: [FanReading] = []
     ) {
         self.primaryCelsius = primaryCelsius
         self.peakCelsius = peakCelsius
@@ -186,6 +217,7 @@ public struct ThermalSnapshot: Sendable, Equatable {
         self.ssdCelsius = ssdCelsius
         self.thermalState = thermalState
         self.sensors = sensors
+        self.fans = fans
     }
 }
 
@@ -224,20 +256,50 @@ public struct DiskSnapshot: Sendable, Equatable {
     }
 }
 
-/// 电池状态快照。
+/// 电池状态与健康度快照（仅带内置电池的 MacBook 生效；台式 Mac 上 hasBattery = false）。
 public struct BatterySnapshot: Sendable, Equatable {
     public let hasBattery: Bool
     public let percent: Int?
     public let isCharging: Bool
     public let isPluggedIn: Bool
+    /// 电池健康度百分比（0...100，当前最大容量 / 出厂设计容量）。
+    public let healthPercent: Int?
+    /// 充放电循环次数。
+    public let cycleCount: Int?
+    /// 实时充放电功率（瓦特 W；正值为充电功率，负值为放电功耗）。
+    public let powerWatts: Double?
+    /// 电池温度（°C）。
+    public let temperatureCelsius: Double?
 
-    public static let empty = BatterySnapshot(hasBattery: false, percent: nil, isCharging: false, isPluggedIn: true)
+    public static let empty = BatterySnapshot(
+        hasBattery: false,
+        percent: nil,
+        isCharging: false,
+        isPluggedIn: true,
+        healthPercent: nil,
+        cycleCount: nil,
+        powerWatts: nil,
+        temperatureCelsius: nil
+    )
 
-    public init(hasBattery: Bool, percent: Int?, isCharging: Bool, isPluggedIn: Bool) {
+    public init(
+        hasBattery: Bool,
+        percent: Int?,
+        isCharging: Bool,
+        isPluggedIn: Bool,
+        healthPercent: Int? = nil,
+        cycleCount: Int? = nil,
+        powerWatts: Double? = nil,
+        temperatureCelsius: Double? = nil
+    ) {
         self.hasBattery = hasBattery
         self.percent = percent
         self.isCharging = isCharging
         self.isPluggedIn = isPluggedIn
+        self.healthPercent = healthPercent
+        self.cycleCount = cycleCount
+        self.powerWatts = powerWatts
+        self.temperatureCelsius = temperatureCelsius
     }
 }
 
@@ -252,6 +314,8 @@ public struct AppUsageItem: Identifiable, Sendable, Equatable {
     public let memoryBytes: UInt64
     /// 聚合包含的进程数。
     public let processCount: Int
+    /// 聚合包含的进程 PID 列表（用于优雅退出 / 强制退出）。
+    public let pids: [pid_t]
 
     public init(
         id: String,
@@ -259,7 +323,8 @@ public struct AppUsageItem: Identifiable, Sendable, Equatable {
         appBundlePath: String?,
         cpuPercent: Double,
         memoryBytes: UInt64,
-        processCount: Int
+        processCount: Int,
+        pids: [pid_t] = []
     ) {
         self.id = id
         self.name = name
@@ -267,6 +332,7 @@ public struct AppUsageItem: Identifiable, Sendable, Equatable {
         self.cpuPercent = cpuPercent
         self.memoryBytes = memoryBytes
         self.processCount = processCount
+        self.pids = pids
     }
 }
 

@@ -14,6 +14,7 @@ private enum PopoverRankMode: String, CaseIterable, Identifiable {
 @Observable
 private final class SystemMonitorPopoverUIState: ObservableObject {
     var rankMode: PopoverRankMode = .memory
+    var pendingForceQuitApp: AppUsageItem?
 }
 
 /// 菜单栏 Popover 内的「系统监控」控制中心风格面板（宽 340pt）。
@@ -43,6 +44,26 @@ public struct SystemMonitorPopoverView: View {
         .frame(width: 340)
         .onAppear {
             store.refreshAirDropStatus()
+        }
+        .confirmationDialog(
+            "确认强制退出「\(ui.pendingForceQuitApp?.name ?? "")」？",
+            isPresented: Binding(
+                get: { ui.pendingForceQuitApp != nil },
+                set: { if !$0 { ui.pendingForceQuitApp = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("强制退出", role: .destructive) {
+                if let target = ui.pendingForceQuitApp {
+                    ui.pendingForceQuitApp = nil
+                    store.terminateApp(target, force: true)
+                }
+            }
+            Button("取消", role: .cancel) {
+                ui.pendingForceQuitApp = nil
+            }
+        } message: {
+            Text("强制退出会立即终止该软件的所有相关进程，未保存的数据可能会丢失。")
         }
     }
 
@@ -248,7 +269,9 @@ public struct SystemMonitorPopoverView: View {
                                 valueText: SystemMonitorFormatters.bytesGB(app.memoryBytes),
                                 fillRatio: Double(app.memoryBytes) / maxMem,
                                 barColor: .purple,
-                                compact: true
+                                compact: true,
+                                onQuit: { store.terminateApp(app, force: false) },
+                                onRequestForceQuit: { ui.pendingForceQuitApp = app }
                             )
                         } else {
                             AppUsageRowView(
@@ -256,7 +279,9 @@ public struct SystemMonitorPopoverView: View {
                                 valueText: String(format: "%.1f%%", app.cpuPercent),
                                 fillRatio: app.cpuPercent / maxCPU,
                                 barColor: SystemMonitorFormatters.cpuColor(min(1.0, app.cpuPercent / 100.0)),
-                                compact: true
+                                compact: true,
+                                onQuit: { store.terminateApp(app, force: false) },
+                                onRequestForceQuit: { ui.pendingForceQuitApp = app }
                             )
                         }
                     }
@@ -271,19 +296,43 @@ public struct SystemMonitorPopoverView: View {
     }
 
     private func networkAndBatteryFooterCard(snap: SystemMetricsSnapshot) -> some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.down").font(.system(size: 9, weight: .bold)).foregroundStyle(.blue)
-                Text(SystemMonitorFormatters.speed(snap.network.downloadBytesPerSec))
-                    .foregroundStyle(.primary)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down").font(.system(size: 9, weight: .bold)).foregroundStyle(.blue)
+                    Text(SystemMonitorFormatters.speed(snap.network.downloadBytesPerSec))
+                        .foregroundStyle(.primary)
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                    Text(SystemMonitorFormatters.speed(snap.network.uploadBytesPerSec))
+                }
+                Spacer(minLength: 4)
+                if let fan = snap.thermal.fans.first {
+                    Label("\(Int(fan.currentRPM.rounded())) RPM", systemImage: "fan.fill")
+                }
             }
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.up").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
-                Text(SystemMonitorFormatters.speed(snap.network.uploadBytesPerSec))
-            }
-            Spacer(minLength: 4)
-            if snap.battery.hasBattery, let pct = snap.battery.percent {
-                Label("\(pct)%", systemImage: snap.battery.isCharging ? "battery.100.bolt" : "battery.75")
+
+            if snap.battery.hasBattery {
+                Divider()
+                HStack(spacing: 10) {
+                    if let pct = snap.battery.percent {
+                        Label("\(pct)%", systemImage: snap.battery.isCharging ? "battery.100.bolt" : "battery.75")
+                            .foregroundStyle(.primary)
+                    }
+                    if let health = snap.battery.healthPercent {
+                        Text("健康 \(health)%")
+                            .foregroundStyle(health < 80 ? .orange : .secondary)
+                    }
+                    if let cycles = snap.battery.cycleCount {
+                        Text("\(cycles) 次循环")
+                    }
+                    Spacer(minLength: 2)
+                    if let watts = snap.battery.powerWatts {
+                        Text(String(format: "%+.1fW", watts))
+                            .foregroundStyle(watts >= 0 ? .green : .secondary)
+                    }
+                }
             }
         }
         .font(.caption2)

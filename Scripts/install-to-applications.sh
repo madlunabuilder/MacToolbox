@@ -9,8 +9,8 @@ DEST_APP="/Applications/${APP_NAME}.app"
 # 若有旧实例在运行则先优雅退出
 pkill -x "$APP_NAME" >/dev/null 2>&1 || true
 
-# 重新打包
-"$ROOT_DIR/Scripts/bundle-app.sh" "${1:-release}"
+# 重新打包（默认构建 arm64 + x86_64 通用包，可传第二个参数 native 加速单架构调试）
+"$ROOT_DIR/Scripts/bundle-app.sh" "${1:-release}" "${2:-universal}"
 
 echo "==> Installing to ${DEST_APP}..."
 rm -rf "$DEST_APP"

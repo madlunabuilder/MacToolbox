@@ -668,4 +668,45 @@ struct ColabCoreTests {
         let current = AirDropService.readCurrentMode()
         #expect(AirDropDiscoverableMode.allCases.contains(current))
     }
+
+    @Test("AppleSMCReader decodes Intel sp78 temperature, fpe2 fan RPM, and flt values accurately")
+    func appleSMCDecodingAndProcessProtection() async {
+        // sp78: 0x41 0x80 => 65.5 °C (Intel CPU 温度经典格式)
+        let sp78 = AppleSMCReader.fourCharCode("sp78")!
+        let temp = AppleSMCReader.decodeSMCValue(typeCode: sp78, bytes: [0x41, 0x80])
+        #expect(temp == 65.5)
+
+        // fpe2: 2400 RPM => 2400 * 4 = 9600 = 0x2580 (Intel 风扇 RPM 格式)
+        let fpe2 = AppleSMCReader.fourCharCode("fpe2")!
+        let rpm = AppleSMCReader.decodeSMCValue(typeCode: fpe2, bytes: [0x25, 0x80])
+        #expect(rpm == 2400.0)
+
+        // flt : 32-bit little-endian float 48.25
+        let flt = AppleSMCReader.fourCharCode("flt ")!
+        let bits = Float(48.25).bitPattern
+        let fltBytes: [UInt8] = [
+            UInt8(bits & 0xFF),
+            UInt8((bits >> 8) & 0xFF),
+            UInt8((bits >> 16) & 0xFF),
+            UInt8((bits >> 24) & 0xFF)
+        ]
+        let fltVal = AppleSMCReader.decodeSMCValue(typeCode: flt, bytes: fltBytes)
+        #expect(fltVal == 48.25)
+
+        // ui8 : fan count = 2
+        let ui8 = AppleSMCReader.fourCharCode("ui8 ")!
+        #expect(AppleSMCReader.decodeSMCValue(typeCode: ui8, bytes: [2]) == 2.0)
+
+        // 进程保护校验：Finder / WindowServer / MacToolbox 自身受保护
+        let finder = AppUsageItem(id: "finder", name: "Finder", appBundlePath: nil, cpuPercent: 1, memoryBytes: 100, processCount: 1, pids: [99999])
+        let selfItem = AppUsageItem(id: "self", name: "Any", appBundlePath: nil, cpuPercent: 1, memoryBytes: 100, processCount: 1, pids: [ProcessInfo.processInfo.processIdentifier])
+        let chrome = AppUsageItem(id: "chrome", name: "Google Chrome", appBundlePath: "/Applications/Google Chrome.app", cpuPercent: 10, memoryBytes: 100, processCount: 3, pids: [88888])
+
+        let isFinderProtected = await MainActor.run { ProcessTerminator.isProtected(finder) }
+        let isSelfProtected = await MainActor.run { ProcessTerminator.isProtected(selfItem) }
+        let isChromeProtected = await MainActor.run { ProcessTerminator.isProtected(chrome) }
+        #expect(isFinderProtected)
+        #expect(isSelfProtected)
+        #expect(!isChromeProtected)
+    }
 }

@@ -14,6 +14,7 @@ private enum SystemMonitorTab: String, CaseIterable, Identifiable {
 @Observable
 private final class SystemMonitorMainUIState: ObservableObject {
     var activeTab: SystemMonitorTab = .overview
+    var pendingForceQuitApp: AppUsageItem?
 }
 
 /// 主窗口「系统监控」详情页：精简概览（CPU / 内存 / 下载网速 / 芯片温度）+ 硬盘空间 + Top 占用软件排行 + 状态栏设置。
@@ -55,6 +56,26 @@ public struct SystemMonitorMainView: View {
                 .help("立即采样硬件指标")
             }
         }
+        .confirmationDialog(
+            "确认强制退出「\(ui.pendingForceQuitApp?.name ?? "")」？",
+            isPresented: Binding(
+                get: { ui.pendingForceQuitApp != nil },
+                set: { if !$0 { ui.pendingForceQuitApp = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("强制退出", role: .destructive) {
+                if let target = ui.pendingForceQuitApp {
+                    ui.pendingForceQuitApp = nil
+                    store.terminateApp(target, force: true)
+                }
+            }
+            Button("取消", role: .cancel) {
+                ui.pendingForceQuitApp = nil
+            }
+        } message: {
+            Text("强制退出会立即终止该软件及其子进程，未保存的数据可能会丢失。")
+        }
     }
 
     // MARK: - Tab 1: 实时监控
@@ -63,6 +84,30 @@ public struct SystemMonitorMainView: View {
         let snap = store.snapshot
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if let feedback = store.lastActionError ?? store.lastActionNotice {
+                    let isErr = (store.lastActionError != nil)
+                    HStack(spacing: 8) {
+                        Image(systemName: isErr ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(isErr ? .red : .green)
+                        Text(feedback)
+                            .font(.callout)
+                        Spacer()
+                        Button {
+                            store.clearActionFeedback()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill((isErr ? Color.red : Color.green).opacity(0.1))
+                    )
+                }
+
                 // 顶部 4 联精简实时卡片
                 LazyVGrid(columns: [
                     GridItem(.flexible(), spacing: 12),
@@ -108,10 +153,22 @@ public struct SystemMonitorMainView: View {
                 // 简洁硬盘占用卡（总容量 / 已使用 / 剩余可用）
                 diskOverviewCard(disk: snap.disk)
 
+                // 电池健康（MacBook 自适应显示）& 风扇转速（有风扇机型自适应显示）
+                if snap.battery.hasBattery || !snap.thermal.fans.isEmpty {
+                    HStack(alignment: .top, spacing: 14) {
+                        if snap.battery.hasBattery {
+                            batteryHealthCard(battery: snap.battery)
+                        }
+                        if !snap.thermal.fans.isEmpty {
+                            fansCard(fans: snap.thermal.fans)
+                        }
+                    }
+                }
+
                 // 隔空投送快捷开关卡片
                 airDropSectionCard
 
-                // 核心主体：CPU 占用最高 & 内存占用最高 软件双列排行
+                // 核心主体：CPU 占用最高 & 内存占用最高 软件双列排行（支持一键退出）
                 HStack(alignment: .top, spacing: 14) {
                     topCPUCard(apps: snap.topCPUApps)
                     topMemoryCard(apps: snap.topMemoryApps, totalMem: snap.memory.totalBytes)
@@ -215,11 +272,92 @@ public struct SystemMonitorMainView: View {
         }
     }
 
+    private func batteryHealthCard(battery: BatterySnapshot) -> some View {
+        let stateText: String = {
+            if battery.isCharging { return "充电中" }
+            if battery.isPluggedIn { return "电源供电" }
+            return "电池供电"
+        }()
+        let healthColor: Color = {
+            guard let h = battery.healthPercent else { return .secondary }
+            if h < 75 { return .red }
+            if h < 85 { return .orange }
+            return .green
+        }()
+
+        return dashboardSectionCard(
+            title: "电池健康",
+            subtitle: stateText
+        ) {
+            HStack(spacing: 14) {
+                statItem(
+                    label: "当前电量",
+                    value: battery.percent.map { "\($0)%" } ?? "—",
+                    accent: battery.isCharging ? .green : .primary
+                )
+                statItem(
+                    label: "电池健康度",
+                    value: battery.healthPercent.map { "\($0)%" } ?? "—",
+                    accent: healthColor
+                )
+                statItem(
+                    label: "循环次数",
+                    value: battery.cycleCount.map { "\($0) 次" } ?? "—"
+                )
+                statItem(
+                    label: "实时功率",
+                    value: battery.powerWatts.map { String(format: "%+.1f W", $0) } ?? "—",
+                    accent: (battery.powerWatts ?? 0) >= 0 ? .green : .primary
+                )
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func fansCard(fans: [FanReading]) -> some View {
+        dashboardSectionCard(
+            title: "风扇转速",
+            subtitle: "\(fans.count) 个物理风扇"
+        ) {
+            VStack(spacing: 10) {
+                ForEach(fans) { fan in
+                    let color: Color = fan.speedRatio >= 0.80 ? .orange : .teal
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Label(fan.name, systemImage: "fan.fill")
+                                .font(.callout.weight(.medium))
+                            Spacer()
+                            Text("\(Int(fan.currentRPM.rounded())) RPM")
+                                .font(.callout.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(color)
+                            if fan.maxRPM > 0 {
+                                Text("/ \(Int(fan.maxRPM.rounded()))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(Color.primary.opacity(0.08))
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(color.gradient)
+                                    .frame(width: geo.size.width * max(0.04, fan.speedRatio))
+                            }
+                        }
+                        .frame(height: 6)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private func topCPUCard(apps: [AppUsageItem]) -> some View {
         let peak = max(20.0, apps.first?.cpuPercent ?? 100.0)
         return dashboardSectionCard(
             title: "CPU 占用最高",
-            subtitle: "已聚合子进程"
+            subtitle: "点右侧 … 可退出"
         ) {
             if apps.isEmpty {
                 Text("当前无显著 CPU 占用软件")
@@ -234,7 +372,9 @@ public struct SystemMonitorMainView: View {
                             item: app,
                             valueText: String(format: "%.1f%%", app.cpuPercent),
                             fillRatio: app.cpuPercent / peak,
-                            barColor: SystemMonitorFormatters.cpuColor(min(1.0, app.cpuPercent / 100.0))
+                            barColor: SystemMonitorFormatters.cpuColor(min(1.0, app.cpuPercent / 100.0)),
+                            onQuit: { store.terminateApp(app, force: false) },
+                            onRequestForceQuit: { ui.pendingForceQuitApp = app }
                         )
                     }
                 }
@@ -262,7 +402,9 @@ public struct SystemMonitorMainView: View {
                             item: app,
                             valueText: SystemMonitorFormatters.bytesGB(app.memoryBytes),
                             fillRatio: Double(app.memoryBytes) / peak,
-                            barColor: .purple
+                            barColor: .purple,
+                            onQuit: { store.terminateApp(app, force: false) },
+                            onRequestForceQuit: { ui.pendingForceQuitApp = app }
                         )
                     }
                 }

@@ -158,6 +158,7 @@ public actor NativeMetricsSampler {
     private var processIdentityCache: [pid_t: ProcessIdentity] = [:]
     private let timebaseNanosPerTick: Double
     private let thermalReader = IOHIDThermalReader()
+    private let smcReader = AppleSMCReader()
 
     // 磁盘空间变化较慢，每 10 次采样刷新一次以减少文件系统元数据读取
     private var diskSampleCounter = 0
@@ -365,10 +366,15 @@ public actor NativeMetricsSampler {
         )
     }
 
-    // MARK: - Thermal (IOKit HID + ProcessInfo.thermalState)
+    // MARK: - Thermal & Fans (IOKit HID on Apple Silicon + AppleSMC on Intel / Fans)
 
     private func sampleThermal() -> ThermalSnapshot {
-        let sensors = thermalReader.readSensors()
+        var sensors = thermalReader.readSensors()
+        // Intel Mac 上 IOHID 0xff00/5 通常无返回，自动回退到原生 AppleSMC 温度键
+        if sensors.isEmpty {
+            sensors = smcReader.readThermalSensors()
+        }
+        let fans = smcReader.readFans()
         let thermalState = ProcessInfo.processInfo.thermalState
 
         let socSensors = sensors.filter { $0.category == .cpuSoC }
@@ -394,7 +400,8 @@ public actor NativeMetricsSampler {
             gpuCelsius: gpu,
             ssdCelsius: ssd,
             thermalState: thermalState,
-            sensors: sensors
+            sensors: sensors,
+            fans: fans
         )
     }
 
@@ -478,28 +485,130 @@ public actor NativeMetricsSampler {
     }
 
     private func sampleBattery() -> BatterySnapshot {
-        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef],
-              !list.isEmpty else {
-            return .empty
+        var hasBattery = false
+        var percent: Int?
+        var isCharging = false
+        var isPluggedIn = true
+
+        if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+           let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] {
+            for ps in list {
+                guard let desc = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any] else {
+                    continue
+                }
+                let type = desc[kIOPSTypeKey as String] as? String
+                if type == kIOPSInternalBatteryType as String {
+                    hasBattery = true
+                    let current = desc[kIOPSCurrentCapacityKey as String] as? Int ?? 0
+                    let maxCap = desc[kIOPSMaxCapacityKey as String] as? Int ?? 100
+                    percent = maxCap > 0 ? min(100, max(0, (current * 100) / maxCap)) : nil
+                    isCharging = (desc[kIOPSIsChargingKey as String] as? Bool) ?? false
+                    let powerState = desc[kIOPSPowerSourceStateKey as String] as? String
+                    isPluggedIn = (powerState == kIOPSACPowerValue as String)
+                    break
+                }
+            }
         }
 
-        for ps in list {
-            guard let desc = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any] else {
-                continue
+        // 从 IORegistry AppleSmartBattery 读取健康度、循环次数、实时瓦数与电池温度
+        let details = readSmartBatteryRegistry()
+        if !hasBattery {
+            // 台式机上 AppleSmartBattery 的容量与电压全为 0，仅当真实存在容量时才认为有电池
+            guard details.designCapacity > 0 || details.rawMaxCapacity > 0 else {
+                return .empty
             }
-            let type = desc[kIOPSTypeKey as String] as? String
-            if type == kIOPSInternalBatteryType as String {
-                let current = desc[kIOPSCurrentCapacityKey as String] as? Int ?? 0
-                let maxCap = desc[kIOPSMaxCapacityKey as String] as? Int ?? 100
-                let pct = maxCap > 0 ? min(100, max(0, (current * 100) / maxCap)) : nil
-                let isCharging = (desc[kIOPSIsChargingKey as String] as? Bool) ?? false
-                let powerState = desc[kIOPSPowerSourceStateKey as String] as? String
-                let isPlugged = (powerState == kIOPSACPowerValue as String)
-                return BatterySnapshot(hasBattery: true, percent: pct, isCharging: isCharging, isPluggedIn: isPlugged)
+            hasBattery = true
+            isCharging = details.isCharging
+            isPluggedIn = details.externalConnected
+        }
+
+        var healthPercent: Int?
+        if details.designCapacity > 0 {
+            let effectiveMax = details.rawMaxCapacity > 0 ? details.rawMaxCapacity : details.nominalMaxCapacity
+            if effectiveMax > 0 {
+                healthPercent = min(100, max(1, Int((Double(effectiveMax) / Double(details.designCapacity) * 100.0).rounded())))
             }
         }
-        return .empty
+
+        var powerWatts: Double?
+        if details.voltageMV > 0 {
+            let ampMA = details.instantAmperageMA != 0 ? details.instantAmperageMA : details.amperageMA
+            let watts = (Double(details.voltageMV) * Double(ampMA)) / 1_000_000.0
+            if watts.isFinite, abs(watts) < 250 {
+                powerWatts = watts
+            }
+        }
+
+        let tempC: Double?
+        if details.temperatureCentikelvin > 20_000 && details.temperatureCentikelvin < 40_000 {
+            tempC = Double(details.temperatureCentikelvin) / 100.0 - 273.15
+        } else {
+            tempC = nil
+        }
+
+        return BatterySnapshot(
+            hasBattery: true,
+            percent: percent,
+            isCharging: isCharging,
+            isPluggedIn: isPluggedIn,
+            healthPercent: healthPercent,
+            cycleCount: details.cycleCount > 0 ? details.cycleCount : nil,
+            powerWatts: powerWatts,
+            temperatureCelsius: tempC
+        )
+    }
+
+    private struct SmartBatteryDetails {
+        var cycleCount: Int = 0
+        var designCapacity: Int = 0
+        var rawMaxCapacity: Int = 0
+        var nominalMaxCapacity: Int = 0
+        var voltageMV: Int = 0
+        var instantAmperageMA: Int = 0
+        var amperageMA: Int = 0
+        var temperatureCentikelvin: Int = 0
+        var isCharging: Bool = false
+        var externalConnected: Bool = true
+    }
+
+    private func readSmartBatteryRegistry() -> SmartBatteryDetails {
+        let matching = IOServiceMatching("AppleSmartBattery")
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == kIOReturnSuccess else {
+            return SmartBatteryDetails()
+        }
+        defer { IOObjectRelease(iterator) }
+
+        let service = IOIteratorNext(iterator)
+        guard service != 0 else { return SmartBatteryDetails() }
+        defer { IOObjectRelease(service) }
+
+        var propsRef: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == kIOReturnSuccess,
+              let dict = propsRef?.takeRetainedValue() as? [String: Any] else {
+            return SmartBatteryDetails()
+        }
+
+        func intVal(_ key: String) -> Int {
+            if let v = dict[key] as? Int { return v }
+            if let v = dict[key] as? Int64 { return Int(v) }
+            if let v = dict[key] as? UInt64 { return Int(bitPattern: UInt(truncatingIfNeeded: v)) }
+            if let n = dict[key] as? NSNumber { return n.intValue }
+            return 0
+        }
+
+        return SmartBatteryDetails(
+            cycleCount: intVal("CycleCount"),
+            designCapacity: intVal("DesignCapacity"),
+            rawMaxCapacity: intVal("AppleRawMaxCapacity"),
+            nominalMaxCapacity: intVal("NominalChargeCapacity"),
+            voltageMV: intVal("Voltage"),
+            instantAmperageMA: intVal("InstantAmperage"),
+            amperageMA: intVal("Amperage"),
+            temperatureCentikelvin: intVal("Temperature"),
+            isCharging: (dict["IsCharging"] as? Bool) ?? false,
+            externalConnected: (dict["ExternalConnected"] as? Bool) ?? true
+        )
     }
 
     // MARK: - Top CPU & Top Memory Applications (libproc, zero subprocesses)
@@ -526,6 +635,7 @@ public actor NativeMetricsSampler {
             var cpuPercent: Double
             var memoryBytes: UInt64
             var processCount: Int
+            var pids: [pid_t]
         }
 
         var nextCPUTime: [pid_t: UInt64] = [:]
@@ -568,6 +678,7 @@ public actor NativeMetricsSampler {
                 existing.cpuPercent += cpuPercent
                 existing.memoryBytes &+= mem
                 existing.processCount += 1
+                existing.pids.append(pid)
                 groups[identity.key] = existing
             } else {
                 groups[identity.key] = Accumulator(
@@ -575,7 +686,8 @@ public actor NativeMetricsSampler {
                     appBundlePath: identity.appBundlePath,
                     cpuPercent: cpuPercent,
                     memoryBytes: mem,
-                    processCount: 1
+                    processCount: 1,
+                    pids: [pid]
                 )
             }
         }
@@ -595,7 +707,8 @@ public actor NativeMetricsSampler {
                 appBundlePath: acc.appBundlePath,
                 cpuPercent: acc.cpuPercent,
                 memoryBytes: acc.memoryBytes,
-                processCount: acc.processCount
+                processCount: acc.processCount,
+                pids: acc.pids
             )
         }
 
@@ -616,10 +729,10 @@ public actor NativeMetricsSampler {
             return cached
         }
 
-        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var pathBuf = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
         if pathLen > 0 {
-            let fullPath = String(cString: pathBuf)
+            let fullPath = Self.decodeNullTerminatedUTF8(pathBuf)
             if let appBundle = Self.extractTopLevelAppBundlePath(from: fullPath) {
                 let appName = URL(fileURLWithPath: appBundle).deletingPathExtension().lastPathComponent
                 let id = ProcessIdentity(key: appBundle, name: appName, appBundlePath: appBundle)
@@ -634,13 +747,18 @@ public actor NativeMetricsSampler {
             }
         }
 
-        var nameBuf = [CChar](repeating: 0, count: 256)
+        var nameBuf = [UInt8](repeating: 0, count: 256)
         proc_name(pid, &nameBuf, UInt32(nameBuf.count))
-        let fallback = String(cString: nameBuf)
+        let fallback = Self.decodeNullTerminatedUTF8(nameBuf)
         let display = fallback.isEmpty ? "PID \(pid)" : fallback
         let id = ProcessIdentity(key: "proc:\(display)", name: display, appBundlePath: nil)
         processIdentityCache[pid] = id
         return id
+    }
+
+    private static func decodeNullTerminatedUTF8(_ buffer: [UInt8]) -> String {
+        let end = buffer.firstIndex(of: 0) ?? buffer.count
+        return String(decoding: buffer[..<end], as: UTF8.self)
     }
 
     private static func extractTopLevelAppBundlePath(from executablePath: String) -> String? {

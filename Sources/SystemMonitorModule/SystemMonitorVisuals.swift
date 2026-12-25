@@ -19,29 +19,36 @@ enum AppIconCache {
     }
 }
 
-/// 单个软件资源占用排行行（原生 App 图标 + 名称 + 进程数 + 占比条 + 精准数值）。
+/// 单个软件资源占用排行行（原生 App 图标 + 名称 + 进程数 + 占比条 + 精准数值 + 可选退出菜单）。
 struct AppUsageRowView: View {
     let item: AppUsageItem
     let valueText: String
     let fillRatio: Double
     let barColor: Color
     let compact: Bool
+    let onQuit: (() -> Void)?
+    let onRequestForceQuit: (() -> Void)?
 
     init(
         item: AppUsageItem,
         valueText: String,
         fillRatio: Double,
         barColor: Color,
-        compact: Bool = false
+        compact: Bool = false,
+        onQuit: (() -> Void)? = nil,
+        onRequestForceQuit: (() -> Void)? = nil
     ) {
         self.item = item
         self.valueText = valueText
         self.fillRatio = min(1.0, max(0.03, fillRatio))
         self.barColor = barColor
         self.compact = compact
+        self.onQuit = onQuit
+        self.onRequestForceQuit = onRequestForceQuit
     }
 
     var body: some View {
+        let protected = ProcessTerminator.isProtected(item)
         HStack(spacing: compact ? 8 : 10) {
             if let nsIcon = AppIconCache.icon(for: item.appBundlePath) {
                 Image(nsImage: nsIcon)
@@ -85,6 +92,35 @@ struct AppUsageRowView: View {
                     }
                 }
                 .frame(height: compact ? 3.5 : 4.5)
+            }
+
+            if !protected, (onQuit != nil || onRequestForceQuit != nil) {
+                Menu {
+                    if let onQuit {
+                        Button("退出「\(item.name)」") {
+                            onQuit()
+                        }
+                    }
+                    if let onRequestForceQuit {
+                        Button("强制退出…", role: .destructive) {
+                            onRequestForceQuit()
+                        }
+                    }
+                    if let bundlePath = item.appBundlePath {
+                        Divider()
+                        Button("在访达中显示") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: bundlePath)])
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: compact ? 12 : 14))
+                        .foregroundStyle(.secondary.opacity(0.75))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("退出或定位此软件")
             }
         }
     }

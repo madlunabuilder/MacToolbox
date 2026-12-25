@@ -6,8 +6,8 @@
 
 ### 1. 系统监控（`SystemMonitorCore` + `SystemMonitorModule`）
 - **顶部状态栏 2x Retina 仪表**：CoreGraphics 绘制双行紧凑仪表（**CPU · 内存 · 实时上传/下载网速**，支持单行文字与逐项自定义开关），有活跃 Colab 会话时右侧自动附带 `⚡` 徽章。
-- **纯原生零子进程采集**：基于 Mach（`host_processor_info` / `host_statistics64`）、`libproc`（`proc_pid_rusage`）、IOKit HID 免 root 芯片温度与 `getifaddrs` 直读，单次采集 < 1ms。
-- **Top 占用软件排行**：自动将多进程 Helper / Renderer 归属到主 `.app` 并展示原生应用图标，实时列出 CPU 与物理内存占用最高的软件。
+- **Apple Silicon + Intel 双架构原生采集**：基于 Mach（`host_processor_info` / `host_statistics64`）、`libproc`（`proc_pid_rusage`）、IOKit HID（Apple Silicon）+ **`AppleSMC`（Intel CPU/GPU 温度与物理风扇 RPM 转速）**、**`AppleSmartBattery`（电池健康度、循环次数、实时充放电功率 W）** 与 `getifaddrs` 直读，零子进程。
+- **Top 占用软件排行与一键退出**：自动将多进程 Helper / Renderer 归属到主 `.app` 并展示原生应用图标，实时列出 CPU 与物理内存占用最高的软件，支持优雅退出 / 二次确认强制退出（自动保护系统关键进程与 MacToolbox 自身）。
 - **硬盘空间 & 隔空投送开关**：一屏查看总体/已用/剩余硬盘空间；菜单栏弹窗与主窗口均内置 **隔空投送（AirDrop）** 一键开关（开启默认切至「所有人」，可随时切「仅限联系人」）。
 
 ### 2. Google Colab 管理（`ColabCore` + `ColabModule`）
@@ -28,7 +28,8 @@
 # 开发调试运行
 swift run MacToolbox
 
-# Release 编译打包并安装到 /Applications 且固定到 Dock
+# Release 编译打包 Universal Binary（arm64 + x86_64）并安装到 /Applications 且固定到 Dock
+# 同时生成 dist/MacToolbox-Universal.zip 供分发到其他 Intel / Apple Silicon Mac
 ./Scripts/install-to-applications.sh
 ```
 
